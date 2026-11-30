@@ -1,0 +1,543 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# cachy-kexec: Fast reboot via kexec for CachyOS / Arch Linux
+
+SCRIPT_NAME="$(basename "$0")"
+DRY_RUN=0
+SELECT_MODE=0
+LIST_ONLY=0
+TEST_ONLY=0
+FORCE_FILE_LOAD=0
+FORCE_DIRECT=0
+UNLOAD_ONLY=0
+ALLOW_NO_INITRD=0
+TARGET_KERNEL=""
+CUSTOM_CMDLINE=""
+
+declare -a KERNEL_ENTRIES=()   # "pkgbase|kver|vmlinuz|initramfs|note"
+declare -a BOOT_ROOTS=()
+
+usage() {
+    cat <<EOF
+Usage: $SCRIPT_NAME [OPTIONS]
+
+Without arguments, performs a fast kexec reboot into the currently running kernel.
+
+Options:
+  -s, --select            Interactively select a kernel (fzf or menu)
+  -k, --kernel <name>     Select a specific kernel (pkgbase or version, e.g. linux-cachyos-lts)
+  -L, --list              List all detected kernels and resolved file paths
+  -t, --test              Test loading the kernel into RAM (kexec -l), verify, and unload (no reboot)
+  -c, --cmdline "<args>"  Override kernel command line (default: cleaned /proc/cmdline)
+  -f, --file-load         Force kexec_file_load syscall (kexec -s, required for Secure Boot)
+  -n, --dry-run           Print commands without loading or rebooting
+  -u, --unload            Unload any previously staged kexec kernel (kexec -u)
+      --allow-no-initrd   Allow kexec without an initramfs (custom kernels only)
+      --direct            Use 'kexec -e' directly instead of 'systemctl kexec' (UNSAFE)
+  -h, --help              Show help message
+EOF
+}
+
+log()  { printf '[INFO] %s\n' "$*"; }
+ok()   { printf '[OK  ] %s\n' "$*"; }
+warn() { printf '[WARN] %s\n' "$*" >&2; }
+err()  { printf '[ERR ] %s\n' "$*" >&2; exit 1; }
+
+check_deps() {
+    if ! command -v kexec >/dev/null 2>&1; then
+        err "Missing 'kexec'. Install with: sudo pacman -S kexec-tools"
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        err "Missing 'systemctl'."
+    fi
+}
+
+ensure_root_if_needed() {
+    if [[ $DRY_RUN -eq 1 || $LIST_ONLY -eq 1 ]]; then
+        if [[ $EUID -ne 0 ]]; then
+            local p
+            for p in /boot /boot/efi /efi; do
+                if [[ -d "$p" && ! -r "$p" ]]; then
+                    warn "Directory $p is not readable without root privileges – run with sudo."
+                fi
+            done
+        fi
+        return 0
+    fi
+
+    if [[ $EUID -ne 0 ]]; then
+        log "Root privileges required, re-executing via sudo..."
+        exec sudo -- "$0" "$@"
+    fi
+}
+
+get_machine_id() {
+    if [[ -r /etc/machine-id ]]; then
+        tr -d '[:space:]' < /etc/machine-id
+    fi
+}
+
+discover_boot_roots() {
+    local -a candidates=("/boot" "/efi" "/boot/efi")
+    if command -v bootctl >/dev/null 2>&1; then
+        local bpath epath
+        bpath="$(bootctl --print-boot-path 2>/dev/null || true)"
+        epath="$(bootctl --print-esp-path 2>/dev/null || true)"
+        if [[ -n "$bpath" ]]; then
+            candidates+=("$bpath")
+        fi
+        if [[ -n "$epath" ]]; then
+            candidates+=("$epath")
+        fi
+    fi
+
+    local dir seen existing
+    for dir in "${candidates[@]}"; do
+        dir="${dir%/}"
+        if [[ -z "$dir" || ! -d "$dir" ]]; then
+            continue
+        fi
+        seen=0
+        if [[ ${#BOOT_ROOTS[@]} -gt 0 ]]; then
+            for existing in "${BOOT_ROOTS[@]}"; do
+                if [[ "$existing" == "$dir" ]]; then
+                    seen=1
+                    break
+                fi
+            done
+        fi
+        if [[ $seen -eq 0 ]]; then
+            BOOT_ROOTS+=("$dir")
+        fi
+    done
+    return 0
+}
+
+infer_pkgbase_from_kver() {
+    local kver="$1"
+    case "$kver" in
+        *-cachyos-lts)      echo "linux-cachyos-lts" ;;
+        *-cachyos-bore)     echo "linux-cachyos-bore" ;;
+        *-cachyos-rt-bore)  echo "linux-cachyos-rt-bore" ;;
+        *-cachyos-rc)       echo "linux-cachyos-rc" ;;
+        *-cachyos-hardened) echo "linux-cachyos-hardened" ;;
+        *-cachyos-server)   echo "linux-cachyos-server" ;;
+        *-cachyos-eevdf)    echo "linux-cachyos-eevdf" ;;
+        *-cachyos-bmq)      echo "linux-cachyos-bmq" ;;
+        *-cachyos-eac)      echo "linux-cachyos-eac" ;;
+        *-cachyos)          echo "linux-cachyos" ;;
+        *-lts)              echo "linux-lts" ;;
+        *-zen)              echo "linux-zen" ;;
+        *-hardened)         echo "linux-hardened" ;;
+        *-arch*)            echo "linux" ;;
+        *)                  echo "" ;;
+    esac
+}
+
+# Pair vmlinuz and initramfs from the same location to avoid mixing stale and current files
+resolve_kernel_files() {
+    local pkgbase="$1"
+    local kver="$2"
+    local machine_id="$3"
+    local vmlinuz=""
+    local initramfs=""
+
+    local -a pairs=()
+    local root
+
+    for root in "${BOOT_ROOTS[@]}"; do
+        # 1. Limine layout (preferred when limine.conf exists in this root)
+        if [[ -n "$machine_id" && -f "${root}/limine.conf" ]]; then
+            pairs+=(
+                "${root}/${machine_id}/${pkgbase}/vmlinuz|${root}/${machine_id}/${pkgbase}/initramfs"
+                "${root}/${machine_id}/${pkgbase}/vmlinuz-${pkgbase}|${root}/${machine_id}/${pkgbase}/initramfs-${pkgbase}"
+                "${root}/${machine_id}/${pkgbase}/vmlinuz-${pkgbase}|${root}/${machine_id}/${pkgbase}/initramfs-${pkgbase}.img"
+            )
+        fi
+
+        # 2. Standard Arch / CachyOS flat layout (systemd-boot, GRUB, rEFInd)
+        pairs+=(
+            "${root}/vmlinuz-${pkgbase}|${root}/initramfs-${pkgbase}.img"
+            "${root}/vmlinuz-${pkgbase}|${root}/initramfs-${kver}.img"
+            "${root}/vmlinuz-${pkgbase}|${root}/booster-${pkgbase}.img"
+            "${root}/vmlinuz-${pkgbase}|${root}/initramfs-${pkgbase}-fallback.img"
+        )
+
+        # 3. Machine-id / BLS layout
+        if [[ -n "$machine_id" ]]; then
+            pairs+=(
+                "${root}/${machine_id}/${pkgbase}/vmlinuz|${root}/${machine_id}/${pkgbase}/initramfs"
+                "${root}/${machine_id}/${pkgbase}/vmlinuz-${pkgbase}|${root}/${machine_id}/${pkgbase}/initramfs-${pkgbase}"
+                "${root}/${machine_id}/${pkgbase}/vmlinuz-${pkgbase}|${root}/${machine_id}/${pkgbase}/initramfs-${pkgbase}.img"
+                "${root}/${machine_id}/${kver}/linux|${root}/${machine_id}/${kver}/initrd"
+            )
+        fi
+    done
+
+    local pair k_path i_path
+    for pair in "${pairs[@]}"; do
+        k_path="${pair%%|*}"
+        i_path="${pair#*|}"
+        if [[ -f "$k_path" && -f "$i_path" ]]; then
+            vmlinuz="$k_path"
+            initramfs="$i_path"
+            break
+        fi
+    done
+
+    # Fallback: locate vmlinuz alone if no complete pair was found
+    if [[ -z "$vmlinuz" ]]; then
+        for pair in "${pairs[@]}"; do
+            k_path="${pair%%|*}"
+            if [[ -f "$k_path" ]]; then
+                vmlinuz="$k_path"
+                break
+            fi
+        done
+        if [[ -z "$vmlinuz" && -f "/usr/lib/modules/${kver}/vmlinuz" ]]; then
+            vmlinuz="/usr/lib/modules/${kver}/vmlinuz"
+        fi
+    fi
+
+    printf '%s|%s\n' "$vmlinuz" "$initramfs"
+}
+
+check_uki_hint() {
+    local pkgbase="$1"
+    local root uki
+    shopt -s nullglob
+    for root in "${BOOT_ROOTS[@]}"; do
+        for uki in "${root}/EFI/Linux/"*"${pkgbase}"*.efi; do
+            warn "Found UKI image: $uki (a standalone UKI cannot be loaded directly via kexec -l --initrd)."
+            shopt -u nullglob
+            return 0
+        done
+    done
+    shopt -u nullglob
+    return 0
+}
+
+discover_kernels() {
+    local running_kver running_pkgbase="" machine_id
+    running_kver="$(uname -r)"
+    machine_id="$(get_machine_id)"
+    discover_boot_roots
+
+    if [[ -f "/usr/lib/modules/${running_kver}/pkgbase" ]]; then
+        running_pkgbase="$(tr -d '[:space:]' < "/usr/lib/modules/${running_kver}/pkgbase")"
+    else
+        running_pkgbase="$(infer_pkgbase_from_kver "$running_kver")"
+        if [[ -z "$running_pkgbase" ]]; then
+            local -a cmd_tokens=()
+            local token
+            read -ra cmd_tokens < /proc/cmdline
+            for token in "${cmd_tokens[@]}"; do
+                if [[ "$token" == BOOT_IMAGE=* ]]; then
+                    local img="${token#BOOT_IMAGE=}"
+                    img="${img##*/}"
+                    if [[ "$img" == vmlinuz-* ]]; then
+                        running_pkgbase="${img#vmlinuz-}"
+                    fi
+                fi
+            done
+        fi
+    fi
+
+    local pkgbase_file kver pkgbase resolved vmlinuz initramfs note
+    shopt -s nullglob
+    for pkgbase_file in /usr/lib/modules/*/pkgbase; do
+        kver="$(basename "$(dirname "$pkgbase_file")")"
+        pkgbase="$(tr -d '[:space:]' < "$pkgbase_file")"
+        resolved="$(resolve_kernel_files "$pkgbase" "$kver" "$machine_id")"
+        vmlinuz="${resolved%%|*}"
+        initramfs="${resolved#*|}"
+
+        if [[ -z "$vmlinuz" ]]; then
+            continue
+        fi
+
+        note=""
+        if [[ "$kver" == "$running_kver" ]]; then
+            note="[running]"
+        elif [[ -n "$running_pkgbase" && "$pkgbase" == "$running_pkgbase" ]]; then
+            note="[updated running: $running_kver -> $kver]"
+        fi
+
+        KERNEL_ENTRIES+=("${pkgbase}|${kver}|${vmlinuz}|${initramfs}|${note}")
+    done
+    shopt -u nullglob
+
+    if [[ ${#KERNEL_ENTRIES[@]} -eq 0 ]]; then
+        err "No usable kernels found in /usr/lib/modules/*/pkgbase."
+    fi
+}
+
+list_kernels() {
+    log "Searched boot directories: ${BOOT_ROOTS[*]}"
+    local entry pkgbase kver vmlinuz initramfs note
+    for entry in "${KERNEL_ENTRIES[@]}"; do
+        IFS='|' read -r pkgbase kver vmlinuz initramfs note <<< "$entry"
+        printf '  * %-22s %-24s %s\n' "$pkgbase" "($kver)" "$note"
+        printf '      vmlinuz  : %s\n' "$vmlinuz"
+        printf '      initramfs: %s\n' "${initramfs:-<NOT FOUND>}"
+    done
+}
+
+build_cmdline() {
+    if [[ -n "$CUSTOM_CMDLINE" ]]; then
+        printf '%s\n' "$CUSTOM_CMDLINE"
+        return 0
+    fi
+
+    local -a cmd_tokens=() cleaned=()
+    local token
+    read -ra cmd_tokens < /proc/cmdline
+    for token in "${cmd_tokens[@]}"; do
+        case "$token" in
+            BOOT_IMAGE=*|initrd=*) continue ;;
+            *) cleaned+=("$token") ;;
+        esac
+    done
+
+    printf '%s\n' "${cleaned[*]}"
+}
+
+detect_file_load() {
+    if [[ $FORCE_FILE_LOAD -eq 1 ]]; then
+        return 0
+    fi
+    if [[ -r /sys/kernel/security/lockdown ]]; then
+        local ld
+        ld="$(< /sys/kernel/security/lockdown)"
+        if [[ "$ld" != *"[none]"* ]]; then
+            warn "Kernel lockdown detected ($ld) – using kexec_file_load (-s)."
+            return 0
+        fi
+    fi
+    return 1
+}
+
+select_default_entry() {
+    local running_kver
+    running_kver="$(uname -r)"
+
+    local entry pkgbase kver note
+    for entry in "${KERNEL_ENTRIES[@]}"; do
+        IFS='|' read -r pkgbase kver _ _ note <<< "$entry"
+        if [[ "$kver" == "$running_kver" ]]; then
+            printf '%s\n' "$entry"
+            return 0
+        fi
+    done
+
+    for entry in "${KERNEL_ENTRIES[@]}"; do
+        IFS='|' read -r pkgbase kver _ _ note <<< "$entry"
+        if [[ "$note" == \[updated* ]]; then
+            warn "Running kernel ($running_kver) was replaced on disk by $kver ($pkgbase)."
+            printf '%s\n' "$entry"
+            return 0
+        fi
+    done
+
+    for entry in "${KERNEL_ENTRIES[@]}"; do
+        IFS='|' read -r pkgbase _ _ _ _ <<< "$entry"
+        if [[ "$pkgbase" == "linux-cachyos" ]]; then
+            warn "Running kernel ($running_kver) not found; falling back to linux-cachyos."
+            printf '%s\n' "$entry"
+            return 0
+        fi
+    done
+
+    warn "Running kernel ($running_kver) not found; falling back to first available kernel."
+    printf '%s\n' "${KERNEL_ENTRIES[0]}"
+}
+
+select_by_name() {
+    local query="$1"
+    local entry pkgbase kver
+    for entry in "${KERNEL_ENTRIES[@]}"; do
+        IFS='|' read -r pkgbase kver _ _ _ <<< "$entry"
+        if [[ "$pkgbase" == "$query" || "$kver" == "$query" ]]; then
+            printf '%s\n' "$entry"
+            return 0
+        fi
+    done
+    err "Kernel '$query' not found."
+}
+
+select_interactive() {
+    if command -v fzf >/dev/null 2>&1; then
+        local lines=() entry pkgbase kver vmlinuz initramfs note i=0
+        for entry in "${KERNEL_ENTRIES[@]}"; do
+            IFS='|' read -r pkgbase kver vmlinuz initramfs note <<< "$entry"
+            lines+=("$(printf '%d\t%-22s\t%-24s\t%s\t%s' "$i" "$pkgbase" "$kver" "${initramfs:-NO_INITRD}" "$note")")
+            i=$((i + 1))
+        done
+
+        local chosen
+        chosen="$(printf '%s\n' "${lines[@]}" | fzf --height=40% --reverse --prompt="Select kernel for kexec > " --with-nth=2..)" || err "Selection cancelled."
+        local idx="${chosen%%$'\t'*}"
+        printf '%s\n' "${KERNEL_ENTRIES[$idx]}"
+        return 0
+    fi
+
+    echo "Available kernels for kexec:" >&2
+    local options=() entry pkgbase kver note
+    for entry in "${KERNEL_ENTRIES[@]}"; do
+        IFS='|' read -r pkgbase kver _ _ note <<< "$entry"
+        options+=("$pkgbase ($kver) $note")
+    done
+
+    local PS3="Enter kernel number: "
+    local opt
+    select opt in "${options[@]}"; do
+        if [[ -n "$opt" ]]; then
+            printf '%s\n' "${KERNEL_ENTRIES[$((REPLY - 1))]}"
+            return 0
+        fi
+        echo "Invalid selection." >&2
+    done
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -s|--select)          SELECT_MODE=1; shift ;;
+            -L|--list)            LIST_ONLY=1; shift ;;
+            -t|--test)            TEST_ONLY=1; shift ;;
+            -k|--kernel)
+                if [[ $# -lt 2 ]]; then err "Option $1 requires a kernel name."; fi
+                TARGET_KERNEL="$2"; shift 2
+                ;;
+            -c|--cmdline)
+                if [[ $# -lt 2 ]]; then err "Option $1 requires a parameter string."; fi
+                CUSTOM_CMDLINE="$2"; shift 2
+                ;;
+            -f|--file-load)       FORCE_FILE_LOAD=1; shift ;;
+            -n|--dry-run)         DRY_RUN=1; shift ;;
+            -u|--unload)          UNLOAD_ONLY=1; shift ;;
+            --allow-no-initrd)    ALLOW_NO_INITRD=1; shift ;;
+            --direct)             FORCE_DIRECT=1; shift ;;
+            -h|--help)            usage; exit 0 ;;
+            *)                    err "Unknown argument: $1 (use --help)" ;;
+        esac
+    done
+}
+
+main() {
+    local orig_args=("$@")
+    parse_args "$@"
+    check_deps
+    ensure_root_if_needed "${orig_args[@]}"
+
+    if [[ $UNLOAD_ONLY -eq 1 ]]; then
+        if [[ $DRY_RUN -eq 1 ]]; then
+            log "[DRY-RUN] kexec -u"
+        else
+            kexec -u
+            ok "Staged kexec kernel unloaded from memory."
+        fi
+        exit 0
+    fi
+
+    discover_kernels
+
+    if [[ $LIST_ONLY -eq 1 ]]; then
+        list_kernels
+        exit 0
+    fi
+
+    local selected
+    if [[ -n "$TARGET_KERNEL" ]]; then
+        selected="$(select_by_name "$TARGET_KERNEL")"
+    elif [[ $SELECT_MODE -eq 1 ]]; then
+        selected="$(select_interactive)"
+    else
+        selected="$(select_default_entry)"
+    fi
+
+    local pkgbase kver vmlinuz initramfs note
+    IFS='|' read -r pkgbase kver vmlinuz initramfs note <<< "$selected"
+
+    local cmdline
+    cmdline="$(build_cmdline)"
+
+    local -a kexec_cmd=(kexec -l "$vmlinuz")
+    if detect_file_load; then
+        kexec_cmd+=(-s)
+    fi
+
+    if [[ -n "$initramfs" ]]; then
+        kexec_cmd+=(--initrd="$initramfs")
+    else
+        check_uki_hint "$pkgbase"
+        if [[ $DRY_RUN -eq 1 ]]; then
+            warn "Initramfs for $pkgbase was not found in (${BOOT_ROOTS[*]})."
+        elif [[ $ALLOW_NO_INITRD -ne 1 ]]; then
+            err "Initramfs for $pkgbase was not found in (${BOOT_ROOTS[*]}). System will likely fail to boot without --initrd."
+        fi
+    fi
+
+    kexec_cmd+=(--append="$cmdline")
+
+    log "Selected kernel : $pkgbase ($kver) $note"
+    log "Kernel image    : $vmlinuz"
+    log "Initramfs       : ${initramfs:-<not found>}"
+    log "Cmdline         : $cmdline"
+
+    local exec_cmd="systemctl kexec"
+    if [[ $TEST_ONLY -eq 1 ]]; then
+        exec_cmd="verify /sys/kernel/kexec_loaded == 1 && kexec -u (test without reboot)"
+    elif [[ $FORCE_DIRECT -eq 1 ]]; then
+        exec_cmd="kexec -e"
+        warn "Using --direct mode: filesystems will NOT be unmounted cleanly!"
+    fi
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        printf '[DRY-RUN] Command 1: '
+        printf '%q ' "${kexec_cmd[@]}"
+        printf '\n'
+        printf '[DRY-RUN] Command 2: %s\n' "$exec_cmd"
+        exit 0
+    fi
+
+    kexec -u 2>/dev/null || true
+
+    log "Loading kernel into memory..."
+    if ! "${kexec_cmd[@]}"; then
+        err "Failed to load kernel using 'kexec -l'."
+    fi
+
+    if [[ -r /sys/kernel/kexec_loaded ]]; then
+        local loaded_state
+        loaded_state="$(< /sys/kernel/kexec_loaded)"
+        if [[ "$loaded_state" != "1" ]]; then
+            err "Kernel failed to load (/sys/kernel/kexec_loaded = $loaded_state)."
+        fi
+    fi
+
+    if [[ $TEST_ONLY -eq 1 ]]; then
+        ok "Kernel successfully staged in RAM (/sys/kernel/kexec_loaded = 1)."
+        log "Unloading test kernel from memory (kexec -u)..."
+        kexec -u
+        if [[ -r /sys/kernel/kexec_loaded ]]; then
+            local unloaded_state
+            unloaded_state="$(< /sys/kernel/kexec_loaded)"
+            if [[ "$unloaded_state" != "0" ]]; then
+                err "Failed to unload kernel (/sys/kernel/kexec_loaded = $unloaded_state)."
+            fi
+        fi
+        ok "Test passed: /sys/kernel/kexec_loaded = 0. System was not rebooted."
+        exit 0
+    fi
+
+    log "Triggering fast reboot ($exec_cmd)..."
+    if [[ $FORCE_DIRECT -eq 1 ]]; then
+        exec kexec -e
+    else
+        exec systemctl kexec
+    fi
+}
+
+main "$@"

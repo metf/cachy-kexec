@@ -15,7 +15,7 @@ It lets you reboot directly into the currently running kernel (or its freshly up
 - **Paired resolution:** Matches `vmlinuz` and `initramfs` from the same directory to avoid mixing current kernels with stale leftover files on shared ESPs.
 - **Interactive & CLI selection:** Choose interactively with `fzf` (or a built-in Bash menu) via `-s`, or specify a kernel directly with `-k`.
 - **Safe `systemd` shutdown:** Stages the kernel with `kexec -l` and triggers `systemctl kexec` so filesystems (including Btrfs) and services shut down cleanly.
-- **Secure Boot / Lockdown aware:** Automatically enables `kexec_file_load` (`kexec -s`) when kernel lockdown is active.
+- **Secure Boot & Lockdown diagnostics:** Reads UEFI Secure Boot state from `efivars` and `/sys/kernel/security/lockdown`, automatically enables `kexec_file_load` (`kexec -s`) when needed, and optionally checks whether `vmlinuz` carries a PE signature (via `sbverify`).
 - **Built-in safe testing (`-t` / `--test`):** Loads the kernel into RAM, verifies `/sys/kernel/kexec_loaded == 1`, and immediately unloads it (`kexec -u`) without rebooting.
 - **Clean cmdline handling:** Strips stale `BOOT_IMAGE=` and `initrd=` arguments from `/proc/cmdline` before passing parameters to the target kernel.
 
@@ -25,16 +25,25 @@ It lets you reboot directly into the currently running kernel (or its freshly up
 - `systemd`
 - `bash` (4.0+)
 - `fzf` *(optional, for interactive fuzzy selection; falls back to a native Bash `select` menu)*
+- `sbsigntools` *(optional, for checking PE signature status of `vmlinuz` under Secure Boot via `sbverify`)*
 
 Install dependencies on CachyOS / Arch Linux:
 
 ```bash
 sudo pacman -S kexec-tools
 # Optional:
-sudo pacman -S fzf
+sudo pacman -S fzf sbsigntools
 ```
 
 ## Installation
+
+### From AUR
+
+Using `paru` or `yay`:
+
+```bash
+paru -S cachy-kexec
+```
 
 ### From source
 
@@ -78,7 +87,7 @@ Options:
 ### Examples
 
 ```bash
-# List all discovered kernels and their vmlinuz/initramfs paths
+# List all discovered kernels, file paths, and Secure Boot / PE signature status
 sudo cachy-kexec -L
 
 # Preview commands without loading or rebooting
@@ -102,7 +111,7 @@ cachy-kexec -k linux-cachyos-lts
 
 - **Save your work first:** `systemctl kexec` shuts down your graphical session and restarts the system just like a regular reboot.
 - **Hardware / GPU drivers:** Because `kexec` skips UEFI/BIOS firmware hardware reset, some devices (most notably proprietary **NVIDIA** GPUs or certain Wi-Fi/Thunderbolt controllers) may occasionally fail to re-initialize cleanly after jumping kernels. AMD and Intel GPUs generally work well.
-- **Secure Boot / Lockdown:** When kernel lockdown is active, `kexec_file_load` (`-s`) requires the target `vmlinuz` image to be signed with a key trusted by the running kernel (e.g., via `sbctl`).
+- **Secure Boot / Lockdown:** When Secure Boot or kernel lockdown is active, `kexec_file_load` (`-s`) requires the target `vmlinuz` image to be signed with a key trusted by the running kernel (UEFI `db`, MOK, or built-in keyring, e.g. via `sbctl`).
 - **UKI images:** Pure Unified Kernel Images (`.efi` in `EFI/Linux/`) cannot be loaded directly with `kexec -l --initrd` without extracting the kernel/initrd first.
 
 ## License

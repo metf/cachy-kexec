@@ -78,6 +78,52 @@ get_machine_id() {
     fi
 }
 
+get_secure_boot_state() {
+    if [[ ! -d /sys/firmware/efi ]]; then
+        echo "non-efi"
+        return 0
+    fi
+
+    local sb_var="/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    if [[ -r "$sb_var" ]] && command -v od >/dev/null 2>&1; then
+        local val
+        val="$(od -An -t u1 "$sb_var" 2>/dev/null | awk '{print $NF}' || true)"
+        case "$val" in
+            1) echo "enabled"; return 0 ;;
+            0) echo "disabled"; return 0 ;;
+        esac
+    fi
+
+    echo "unknown"
+}
+
+get_lockdown_state() {
+    if [[ -r /sys/kernel/security/lockdown ]]; then
+        local ld
+        ld="$(< /sys/kernel/security/lockdown)"
+        if [[ "$ld" =~ \[([a-zA-Z0-9_-]+)\] ]]; then
+            echo "${BASH_REMATCH[1]}"
+            return 0
+        fi
+        echo "$ld"
+        return 0
+    fi
+    echo "unknown"
+}
+
+get_pe_signature_state() {
+    local img="$1"
+    if [[ ! -r "$img" ]] || ! command -v sbverify >/dev/null 2>&1; then
+        echo "unchecked"
+        return 0
+    fi
+    if sbverify --list "$img" 2>/dev/null | grep -q '^signature '; then
+        echo "signed"
+    else
+        echo "unsigned"
+    fi
+}
+
 discover_boot_roots() {
     local -a candidates=("/boot" "/efi" "/boot/efi")
     if command -v bootctl >/dev/null 2>&1; then
@@ -274,12 +320,23 @@ discover_kernels() {
 }
 
 list_kernels() {
+    local sb_state ld_state
+    sb_state="$(get_secure_boot_state)"
+    ld_state="$(get_lockdown_state)"
+
     log "Searched boot directories: ${BOOT_ROOTS[*]}"
-    local entry pkgbase kver vmlinuz initramfs note
+    log "Security status: Secure Boot=$sb_state | Kernel lockdown=$ld_state"
+
+    local entry pkgbase kver vmlinuz initramfs note pe_state sig_tag
     for entry in "${KERNEL_ENTRIES[@]}"; do
         IFS='|' read -r pkgbase kver vmlinuz initramfs note <<< "$entry"
+        pe_state="$(get_pe_signature_state "$vmlinuz")"
+        sig_tag=""
+        if [[ "$pe_state" != "unchecked" ]]; then
+            sig_tag=" [PE: $pe_state]"
+        fi
         printf '  * %-22s %-24s %s\n' "$pkgbase" "($kver)" "$note"
-        printf '      vmlinuz  : %s\n' "$vmlinuz"
+        printf '      vmlinuz  : %s%s\n' "$vmlinuz" "$sig_tag"
         printf '      initramfs: %s\n' "${initramfs:-<NOT FOUND>}"
     done
 }
@@ -304,16 +361,19 @@ build_cmdline() {
 }
 
 detect_file_load() {
+    local sb_state="$1"
+    local ld_state="$2"
+
     if [[ $FORCE_FILE_LOAD -eq 1 ]]; then
         return 0
     fi
-    if [[ -r /sys/kernel/security/lockdown ]]; then
-        local ld
-        ld="$(< /sys/kernel/security/lockdown)"
-        if [[ "$ld" != *"[none]"* ]]; then
-            warn "Kernel lockdown detected ($ld) – using kexec_file_load (-s)."
-            return 0
-        fi
+    if [[ "$ld_state" != "none" && "$ld_state" != "unknown" ]]; then
+        warn "Kernel lockdown detected ($ld_state) – using kexec_file_load (-s)."
+        return 0
+    fi
+    if [[ "$sb_state" == "enabled" ]]; then
+        warn "UEFI Secure Boot is enabled – using kexec_file_load (-s)."
+        return 0
     fi
     return 1
 }
@@ -460,12 +520,16 @@ main() {
     local pkgbase kver vmlinuz initramfs note
     IFS='|' read -r pkgbase kver vmlinuz initramfs note <<< "$selected"
 
-    local cmdline
+    local cmdline sb_state ld_state pe_state use_file_load=0
     cmdline="$(build_cmdline)"
+    sb_state="$(get_secure_boot_state)"
+    ld_state="$(get_lockdown_state)"
+    pe_state="$(get_pe_signature_state "$vmlinuz")"
 
     local -a kexec_cmd=(kexec -l "$vmlinuz")
-    if detect_file_load; then
+    if detect_file_load "$sb_state" "$ld_state"; then
         kexec_cmd+=(-s)
+        use_file_load=1
     fi
 
     if [[ -n "$initramfs" ]]; then
@@ -484,7 +548,12 @@ main() {
     log "Selected kernel : $pkgbase ($kver) $note"
     log "Kernel image    : $vmlinuz"
     log "Initramfs       : ${initramfs:-<not found>}"
+    log "Security        : Secure Boot=$sb_state | Lockdown=$ld_state | PE signature=$pe_state"
     log "Cmdline         : $cmdline"
+
+    if [[ $use_file_load -eq 1 && "$pe_state" == "unsigned" ]]; then
+        warn "Target kernel has no PE signature – kexec_file_load (-s) will likely reject it under Secure Boot/lockdown."
+    fi
 
     local exec_cmd="systemctl kexec"
     if [[ $TEST_ONLY -eq 1 ]]; then
@@ -506,6 +575,9 @@ main() {
 
     log "Loading kernel into memory..."
     if ! "${kexec_cmd[@]}"; then
+        if [[ $use_file_load -eq 1 || "$sb_state" == "enabled" ]]; then
+            err "Failed to load kernel with 'kexec -s'. Under Secure Boot / kernel lockdown, the target vmlinuz must be signed with a key trusted in UEFI db, MOK, or the kernel keyring (e.g. via sbctl)."
+        fi
         err "Failed to load kernel using 'kexec -l'."
     fi
 

@@ -2,7 +2,7 @@
 Type=Application
 Name=CachyOS Fast Reboot (kexec)
 Comment=Fast reboot into the current or selected kernel via kexec
-Exec=/usr/local/bin/cachy-kexec -s
+Exec=cachy-kexec -s
 Icon=system-reboot
 Terminal=true
 Categories=System;
